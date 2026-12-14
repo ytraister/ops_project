@@ -1,0 +1,10 @@
+# 忽略安装包目录
+00 部署/install/
+
+# 忽略 CICD 目录下的大安装包
+06 CICD/旧文档_DevOps/install/
+06 CICD/旧文档_Neewer App组/install/
+06 CICD/旧文档_Neewer Web组/install/
+
+# 忽略 Docker 目录下的大安装包
+09 容器化/Docker/install/
