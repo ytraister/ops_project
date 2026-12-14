@@ -1,0 +1,206 @@
+// ProManage_后端
+pipeline {
+    agent any
+	
+	parameters {
+		choice(
+            name: 'ACTION',
+            choices: ['deploy', 'rollback'],
+            description: '操作类型'	
+        )
+        string(
+            name: 'ROLLBACK_BUILD',
+            defaultValue: '',
+            description: '要回滚的构建号（例如：11）'
+        )
+    }
+    
+    environment {
+		// 站点配置
+		SITE_NAME = "ProManage"
+		IIS_SERVER = "192.168.2.106"
+		IIS_SCRIPT = "C:\\deploy_iis.ps1"
+		IIS_DIR = "C:\\Websites\\${SITE_NAME}"
+		IIS_PORT = "19001"
+		IIS_CHECK_URL = "http://${IIS_SERVER}:${IIS_PORT}"
+		
+		// 构建与发布配置
+		SCRIPT = "C:\\Scripts\\build_ProManage.bat"
+        SOURCE_DIR = "C:\\Publish\\ProManageWebAPI"
+		SEVENZIP_PATH = "C:\\Program Files\\7-Zip\\7z.exe"
+		ZIP_NAME = "${SITE_NAME}_${BUILD_NUMBER}.7z"
+        WORKSPACE_ZIP = "${WORKSPACE}\\${ZIP_NAME}"
+		
+		// SQL配置
+		SQL_SCRIPT_PATH = "C:\\GitAPP\\ProManage\\ProManageWebAPI\\docs"
+        SQL_SERVER = "192.168.2.244"
+        SQL_DATABASE = "ProjectManageNeewer"
+        SQL_USER = "sa"
+		SQL_CRED = "2.244_db"
+		SQL_SCRIPT = "C:\\run_sql.ps1"
+    }
+    
+    stages {
+		stage('1. 拉取代码并构建') {
+			when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+                    echo "执行构建脚本：${SCRIPT}"
+                    def batResult = bat(script: "${SCRIPT}", returnStatus: true)
+                    if (batResult != 0) { error("构建失败，状态码：${batResult}") }
+                    echo "✅ 构建完成"
+					
+					// 检查目录是否为空、大小是否 >= 1MB
+					def check = powershell(script: """
+						\$dir = '${env.SOURCE_DIR}'
+						
+						# 获取所有文件
+						\$files = Get-ChildItem \$dir -Recurse -File
+						# 无文件 → 失败
+						if (\$files.Count -eq 0) { exit 1 }
+    
+						# 大小 <1MB → 失败
+						\$size = (\$files | Measure-Object Length -Sum).Sum
+						if (\$size -lt 1MB) { exit 1 }
+					""", returnStatus: true)
+					if (check != 0) {
+						error("❌ 发布目录无效：目录为空/小于1MB")
+					}
+				}
+			}
+        }
+        
+        stage('2. 打包成ZIP') {
+			when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+					echo "打包目录：${SOURCE_DIR} → ${WORKSPACE_ZIP}"
+					
+					echo "删除配置文件：${SOURCE_DIR}\\appsettings.json"
+					bat "if exist \"${SOURCE_DIR}\\appsettings.json\" del /q \"${SOURCE_DIR}\\appsettings.json\""
+
+					// 使用 7z 压缩
+                    bat """
+                        \"${env.SEVENZIP_PATH}\" a -t7z \"${env.WORKSPACE_ZIP}\" \"${env.SOURCE_DIR}\\*\" -mx=5 -mmt
+                    """
+                    if (!fileExists(WORKSPACE_ZIP)) { error("7Z打包失败：${WORKSPACE_ZIP}不存在") }
+                    
+                    def archiveSize = bat(script: "powershell -Command \"(Get-Item '${env.WORKSPACE_ZIP}').Length / 1MB\"", returnStdout: true).trim()
+                    echo "✅ 打包完成：${ZIP_NAME} (大小: ${archiveSize} MB)"
+                }
+            }
+        }
+		
+		stage('3. 推送文件到目标服务器') {
+			when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+					echo "推送ZIP到远程服务器：C:\\PublishBak\\"
+                    sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        sourceFiles: env.ZIP_NAME,
+                                        remoteDirectory: "${JOB_NAME}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+				}
+			}
+		}
+		
+		stage('4. 回滚') {
+			when { expression { params.ACTION == 'rollback' } }
+			steps {
+				script {
+					def rollbackBuild = params.ROLLBACK_BUILD.trim()
+					echo "回滚到构建号: ${rollbackBuild}"
+					
+					// 构建回滚ZIP文件名
+					def rollbackArchiveName = "${SITE_NAME}_${rollbackBuild}.7z"
+					def rollbackZipPath = "${WORKSPACE}\\${rollbackZipName}"
+					
+					// 检查回滚文件是否存在
+					if (!fileExists(rollbackZipPath)) {
+						error("找不到回滚文件: ${rollbackZipPath}")
+					}
+					echo "✅ 找到回滚文件: ${rollbackZipName}"
+					
+					sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        sourceFiles: rollbackZipName,
+                                        remoteDirectory: "${JOB_NAME}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+					// 设置部署ZIP名称（使用环境变量）
+					env.DEPLOY_ZIP_NAME = rollbackZipName
+            
+					echo "✅ 回滚文件推送完成"
+					echo "部署ZIP名称设置为: ${env.DEPLOY_ZIP_NAME}"
+				}
+			}
+		}
+		
+		stage('5. 远程部署iis站点') {
+            steps {
+                script {
+					// 获取要部署的ZIP文件名
+                    def deployZip = (params.ACTION == 'rollback') ? env.DEPLOY_ZIP_NAME : env.ZIP_NAME
+					
+					echo "开始远程部署站点"
+					echo "操作类型: ${params.ACTION}"
+                    echo "部署ZIP文件: ${deployZip}"
+                    sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        execCommand: "chcp 65001 && powershell -ExecutionPolicy Bypass -File ${IIS_SCRIPT} -projectName ${JOB_NAME} -zipFile ${deployZip} -siteName ${SITE_NAME} -port ${IIS_PORT} -iisDir ${IIS_DIR}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+					
+					// 3. 使用curl验证IIS站点
+					echo "尝试从Jenkins访问（二次验证）"
+					try {
+						statusCode = bat(script: "@echo off & curl -s -o nul -w \"%%{http_code}\" ${env.IIS_CHECK_URL}", returnStdout: true).trim().split('\n')[-1].trim()
+						echo "Jenkins访问响应码: ${statusCode}"
+						if (statusCode == "200") {
+							echo "✅ Jenkins可直接访问站点"
+						} else {
+							echo "⚠️ Jenkins无法直接访问，但远程服务器已验证成功"
+						}
+					} catch (Exception e) {
+						echo "⚠️ Jenkins访问失败: ${e.getMessage()}"
+						echo "✅ 部署已成功，远程服务器验证通过"
+					}
+				}
+			}
+		}
+	}
+    
+    post {
+        success { echo "✅ 全流程发布成功" }
+        failure { echo "❌ 发布失败，请检查日志" }
+    }
+}

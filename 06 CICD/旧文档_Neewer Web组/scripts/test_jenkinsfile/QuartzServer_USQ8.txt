@@ -1,0 +1,204 @@
+// USQ8.QuartzServer
+pipeline {
+    agent any
+    
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['deploy', 'rollback'],
+            description: '操作类型'
+        )
+        string(
+            name: 'ROLLBACK_BUILD',
+            defaultValue: '',
+            description: '要回滚的构建号（例如：11）'
+        )
+    }
+    
+    environment {
+        // 服务配置
+		IIS_SERVER = "192.168.2.106"
+		SERVICE_NAME = "Q8Quartz.Server"
+		SERVICE_SCRIPT = "C:\\deploy_winservice.ps1"
+		SERVICE_DIR = "C:\\ServerApps\\USQ8_QuartzServer"
+        
+        // 构建与发布配置
+		SCRIPT = "C:\\Scripts\\USQ8\\build_USQ8_QuartzServer.bat"
+        SOURCE_DIR = "C:\\GitAPP\\USWMSQ8\\project\\Quartz.Server\\bind\\Release"
+		PUBLISH_DIR = "C:\\Publish\\USQ8\\USQ8_QuartzServer_release"
+        SEVENZIP_PATH = "C:\\Program Files\\7-Zip\\7z.exe"
+        ZIP_NAME = "${SERVICE_NAME}_${BUILD_NUMBER}.7z"
+        WORKSPACE_ZIP = "${WORKSPACE}\\${ZIP_NAME}"
+    }
+    
+    stages {
+        stage('1. 编译并打包Service文件') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+                    echo "执行编译脚本：${SCRIPT}"
+                    def batResult = bat(script: "${SCRIPT}", returnStatus: true)
+                    if (batResult != 0) { error("编译失败，状态码：${batResult}") }
+                    echo "✅ 编译完成"
+                    
+                    // 检查目录是否为空、大小是否 >= 1MB
+                    def check = powershell(script: """
+                        \$dir = '${env.SOURCE_DIR}'
+                        
+                        # 获取所有文件
+                        \$files = Get-ChildItem \$dir -Recurse -File
+                        # 无文件 → 失败
+                        if (\$files.Count -eq 0) { exit 1 }
+    
+                        # 大小 <1MB → 失败
+                        \$size = (\$files | Measure-Object Length -Sum).Sum
+                        if (\$size -lt 1MB) { exit 1 }
+                    """, returnStatus: true)
+                    if (check != 0) {
+                        error("❌ 发布目录无效：目录为空/小于1MB")
+                    }
+                }
+            }
+        }
+        
+        stage('2. 打包成ZIP（删除Configs）') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+                    echo "=========================================="
+                    echo "开始打包 Service 文件"
+                    echo "=========================================="
+                    
+                    // 1. 清理并重建发布目录
+                    echo "[1/5] 清理发布目录..."
+                    bat "if exist \"${PUBLISH_DIR}\" rmdir /s /q \"${PUBLISH_DIR}\""
+                    bat "mkdir \"${PUBLISH_DIR}\""
+                    
+                    // 2. 复制所有文件到发布目录（不再筛选当天文件）
+					echo "[2/5] 复制所有文件到发布目录..."
+					bat "xcopy /E /I /Y \"${SOURCE_DIR}\" \"${PUBLISH_DIR}\""
+					powershell """
+						\$src = '${env.SOURCE_DIR}'
+						\$dst = '${env.PUBLISH_DIR}'
+						\$files = Get-ChildItem \$src -Recurse -File
+						Write-Host "已复制文件总数: \$(\$files.Count)"
+						Write-Host "✅ 文件复制完成"
+					"""
+                    
+                    // 3. 删除排除的目录
+                    echo "[3/5] 删除排除目录..."
+                    bat "if exist \"${PUBLISH_DIR}\\Configs\" rd /s /q \"${PUBLISH_DIR}\\Configs\""
+					bat "if exist \"${PUBLISH_DIR}\\app.publish\" rd /s /q \"${PUBLISH_DIR}\\app.publish\""
+                    
+                    // 4. 删除排除的文件
+                    echo "[4/5] 删除排除文件..."
+                    bat """
+						cd /d \"${env.PUBLISH_DIR}\"
+						del /q *.application *.manifest quartz_jobs.xml 2>nul
+					"""
+                    
+                    // 5. 打包成 7z 压缩包
+                    echo "[5/5] 打包成压缩文件"
+                    bat """
+                        \"${env.SEVENZIP_PATH}\" a -t7z \"${env.WORKSPACE_ZIP}\" \"${env.PUBLISH_DIR}\\*\" -mx=5 -mmt
+                    """
+                    
+                    if (!fileExists(WORKSPACE_ZIP)) { error("ZIP打包失败：${WORKSPACE_ZIP}不存在") }
+                    
+                    // 显示压缩包大小
+                    def archiveSize = bat(script: "powershell -Command \"(Get-Item '${env.WORKSPACE_ZIP}').Length / 1MB\"", returnStdout: true).trim()
+                    echo "✅ 打包完成：${ZIP_NAME} (大小: ${archiveSize} MB)"
+                }
+            }
+        }
+        
+        stage('3. 推送文件到目标服务器') {
+            when { expression { params.ACTION == 'deploy' } }
+            steps {
+                script {
+                    echo "推送ZIP到远程服务器：C:\\PublishBak\\"
+                    sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: env.IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        sourceFiles: env.ZIP_NAME,
+                                        remoteDirectory: "${JOB_NAME}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                }
+            }
+        }
+        
+        stage('4. 回滚') {
+            when { expression { params.ACTION == 'rollback' } }
+            steps {
+                script {
+                    def rollbackBuild = params.ROLLBACK_BUILD.trim()
+                    echo "回滚到构建号: ${rollbackBuild}"
+                    
+                    def rollbackZipName = "${SERVICE_NAME}_${rollbackBuild}.7z"
+                    def rollbackZipPath = "${WORKSPACE}\\${rollbackZipName}"
+                    
+                    if (!fileExists(rollbackZipPath)) {
+                        error("找不到回滚文件: ${rollbackZipPath}")
+                    }
+                    echo "✅ 找到回滚文件: ${rollbackZipName}"
+                    
+                    sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: env.IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        sourceFiles: rollbackZipName,
+                                        remoteDirectory: "${JOB_NAME}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                    env.DEPLOY_ZIP_NAME = rollbackZipName
+                    echo "✅ 回滚文件推送完成"
+                    echo "部署ZIP名称设置为: ${env.DEPLOY_ZIP_NAME}"
+                }
+            }
+        }
+        
+        stage('5. 远程部署Windows Service') {
+            steps {
+                script {
+                    def deployZip = (params.ACTION == 'rollback') ? env.DEPLOY_ZIP_NAME : env.ZIP_NAME
+                    sshPublisher(
+                        publishers: [
+                            sshPublisherDesc(
+                                verbose: true,
+                                configName: env.IIS_SERVER,
+                                transfers: [
+                                    sshTransfer(
+                                        execCommand: "chcp 65001 && powershell -ExecutionPolicy Bypass -File ${SERVICE_SCRIPT} -projectName ${JOB_NAME} -zipFile ${deployZip} -serviceDir ${SERVICE_DIR} -serviceName ${SERVICE_NAME}",
+                                        execTimeout: 300000
+                                    )
+                                ]
+                            )
+                        ]
+                    )
+                    echo "✅ Windows Service 部署完成"
+                }
+            }
+        }
+    }
+    
+    post {
+        success { echo "✅ 全流程发布成功" }
+        failure { echo "❌ 发布失败，请检查日志" }
+    }
+}

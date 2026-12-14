@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>跨域问题演示</title>
+    <script src="https://unpkg.com/axios@1.9.0/dist/axios.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            background-color: #f5f7fa;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            background-color: white;
+            border-radius: 12px;
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+            padding: 40px;
+            text-align: center;
+        }
+
+        button {
+            background-color: #007bff;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 5px;
+            cursor: pointer;
+            transition: background-color 0.3s ease;
+        }
+
+        button:hover {
+            background-color: #0056b3;
+        }
+
+        .result {
+            margin-top: 20px;
+            padding: 15px;
+            background-color: #e9ecef;
+            border-radius: 5px;
+            display: none; /* Initially hide the result */
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <button id="btn">获取数据</button>
+    <div id="result" class="result"></div>
+</div>
+
+<script>
+    document.getElementById('btn').addEventListener('click', function() {
+        const resultElement = document.getElementById('result');
+        resultElement.style.display = 'none'; // Hide result before new request
+
+        axios.get('http://192.168.100.102:6250/getUser')
+            .then(function(response) {
+                if (response.data) { // Check if data exists
+                    resultElement.textContent = JSON.stringify(response.data, null, 2);
+                    resultElement.style.display = 'block'; // Show result only if there is data
+                }
+            })
+            .catch(function(error) {
+                console.error('Error fetching data:', error);
+            });
+    });
+</script>
+
+</body>
+</html>
